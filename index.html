@@ -7,7 +7,7 @@
 <title>تحدي الشلة</title>
 <meta name="description" content="ألعاب للشلة من 2 لـ 8 لاعيبة: موسوعة أسئلة في كل المجالات، وعالم الكورة، وألعاب قعدة.">
 <meta name="theme-color" content="#15111D">
-<meta name="shella-build" content="mwdaxi8o">
+<meta name="shella-build" content="my6g6kmz">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" type="image/png" href="icon-192.png">
 <link rel="apple-touch-icon" href="icon-192.png">
@@ -256,6 +256,7 @@ body.playing .bnav { display: none !important; }
 .get-x { position: absolute; top: 10px; inset-inline-end: 10px; }
 .get-app a.btn, .about-get a.btn { text-decoration: none; }
 .about-get { margin-top: 10px; }
+.about-privacy { display: inline-block; padding: 8px; color: var(--muted); }
 .get-steps h2 { margin: 0 0 10px; font: 400 26px/1.2 var(--f-display); color: var(--paper); }
 .about-site { display: grid; gap: 2px; justify-items: center; margin: 14px 0 0; font-weight: 600; color: var(--muted); }
 .about-site a { font: 700 16px/1.4 var(--f-body); color: var(--yellow); overflow-wrap: anywhere; }
@@ -7999,7 +8000,8 @@ button.o-ans { cursor: pointer; }
       h('div', { class: 'about-site' }, h('span', null, 'الموقع، للي معاهوش التطبيق:'),
         h('a', { href: SITE, target: IN_APP ? null : '_blank', rel: 'noopener', dir: 'ltr', lang: 'en' }, SITE.replace(/^https:\/\/|\/$/g, ''))),
       ON_SITE ? h('div', { class: 'row-act center about-get' }, getAppButtons()) : null,
-      h('p', { class: 'hint' }, 'الأسئلة بتتسجل في جهازك عشان ما تتكررش، والنتيجة بتفضل محفوظة لحد ما تصفّروها.')), { wide: true });
+      h('p', { class: 'hint' }, 'الأسئلة بتتسجل في جهازك عشان ما تتكررش، والنتيجة بتفضل محفوظة لحد ما تصفّروها.'),
+      h('a', { class: 'about-privacy', href: SITE + 'privacy.html', target: IN_APP ? null : '_blank', rel: 'noopener' }, 'سياسة الخصوصية')), { wide: true });
   }
 
   // ---------- setup ----------
@@ -9895,22 +9897,25 @@ button.o-ans { cursor: pointer; }
     if (R) closeRoom(R, true);
     firstSeen.clear();
     const s = R = { code, host, hs, st: hs, alive: true, up: 0, heard: 0, failed: false, pending: new Map(), mine: {}, played: {}, bus: {},
-      seen: new Map(), done: new Map(), sid: 0, key: '', view: null, timers: [], ticks: 0, prev: {} };
+      seen: new Map(), done: new Map(), quiet: Date.now(), ticked: Date.now(), sid: 0, key: '', view: null, timers: [], ticks: 0, prev: {} };
     s.room = N.room(code, {
       will: { sub: 'u/' + ME.pid, data: null },
-      onLink: (up) => { if (!s.alive) return; s.up = up; if (up) { s.failed = false; hello(s); if (s.host) s.room.pub('s', s.hs, true); } render(s); },
+      onLink: (up) => { if (!s.alive) return; if (up && !s.up) s.quiet = Date.now(); s.up = up; if (up) { s.failed = false; hello(s); if (s.host) s.room.pub('s', s.hs, true); } render(s); },
       onFail: () => { if (!s.alive) return; s.failed = true; render(s); },
     });
     s.room.on('s', (d) => recvState(s, d));
-    if (host) {
-      s.room.on('u/+', (d, w) => hostPresence(s, w[0], d));
-      s.room.on('a', (d) => { if (d && typeof d.pid === 'string') hostAct(s, d.pid, d); });
-    }
+    if (host) hostListen(s);
     s.timers.push(setInterval(() => tick(s), 2000));
     ME.last = { code, at: Date.now(), host }; saveMe();
     U.requestWake();
     showRoom(s);
     if (host) commit(s);
+  }
+  function hostListen(s) {
+    if (s.listening) return;
+    s.listening = true;
+    s.room.on('u/+', (d, w) => { if (s.host) hostPresence(s, w[0], d); });
+    s.room.on('a', (d) => { if (s.host && d && typeof d.pid === 'string') hostAct(s, d.pid, d); });
   }
   function hello(s) { if (!s.host) s.room.pub('u/' + ME.pid, { name: ME.name, t: Date.now() }, true); }
   function tick(s) {
@@ -9926,7 +9931,66 @@ button.o-ans { cursor: pointer; }
       if (s.ticks % 5 === 0) hello(s);
       for (const [k, a] of s.pending) { if (Date.now() - a.at > 60000) s.pending.delete(k); else s.room.pub('a', a); }
       paintLink(s);
+      watchHost(s);
     }
+  }
+
+  // ---------- handover: the room outlives its host ----------
+  // A state carries a term `e`; each takeover adds one, and the higher term wins everywhere (same term: the smaller
+  // player id). When the host has been silent too long, the first online guest takes the room; the next ones wait
+  // 5 seconds more each, so normally only one does. In the lobby the wait is long: the host may just be in WhatsApp
+  // sending the code. The old host, when it comes back, hears the higher term and stays as an ordinary player.
+  const hostId = (st) => (st.players.find((p) => p.host) || {}).id || '';
+  const newer = (a, b) => (a.e || 0) !== (b.e || 0) ? (a.e || 0) > (b.e || 0) : hostId(a) !== hostId(b) ? hostId(a) < hostId(b) : null;
+  function watchHost(s) {
+    const now = Date.now();
+    if (now - s.ticked > 6000) s.quiet = now; // this phone was asleep: the silence was ours
+    s.ticked = now;
+    const st = s.st;
+    if (!s.up || !st || document.hidden || !playerOf(st, ME.pid)) return;
+    const line = st.players.filter((p) => p.on && !p.host).map((p) => p.id);
+    const rank = line.includes(ME.pid) ? line.indexOf(ME.pid) : line.length;
+    if (now - s.quiet > (st.phase === 'game' ? 14000 : 40000) + rank * 5000) takeOver(s);
+  }
+  function takeOver(s) {
+    const st = JSON.parse(JSON.stringify(s.st)), old = st.g, now = Date.now();
+    st.e = (st.e || 0) + 1; st.v++; st.acks = {};
+    st.players.forEach((p) => { if (p.host) { p.host = false; p.on = false; } if (p.id === ME.pid) { p.host = true; p.on = true; } else if (p.on) s.seen.set(p.id, now); });
+    s.host = true; s.hs = s.st = st; s.key = '';
+    s.pending.clear();
+    s.sid = ((old && old.s && old.s.sid) || s.sid) + 100; // clear of any step the old host reached unseen
+    ME.last = { code: s.code, at: now, host: true }; saveMe();
+    hostListen(s);
+    toast('المضيف فصل، وإنت بقيت المضيف');
+    if (st.phase === 'game' && old && old.s) resumeGame(s, old); else commit(s);
+  }
+  // The questions lived on the old host, so the game goes on with new ones for the rounds that were left.
+  function resumeGame(s, old) {
+    const def = ogById(old.id), o = JSON.parse(JSON.stringify(old.o));
+    const left = old.n - old.i - (['reveal', 'oreveal', 'kick'].includes(old.s.kind) ? 1 : 0);
+    if (old.id !== 'spy') {
+      if (left <= 0) { s.hs.g = old; return endGame(s, old.titles ? { titles: old.titles } : null); }
+      if (old.id === 'pens') o.rounds = Math.max(1, Math.round(left / Math.max(1, onlineCount(s.hs))));
+      else if (old.id === 'bus') o.rounds = left;
+      else o.count = left;
+    }
+    startGame(s, def, o);
+    const g = s.hs.g;
+    if (!s.eng || !g) return toLobby(s);
+    g.o = old.o;
+    g.gain = Object.assign({}, old.gain);
+    if (old.titles) g.titles = old.titles;
+    commit(s);
+  }
+  function stepDown(s, d) {
+    clearTimeout(s.stepT); clearTimeout(s.allT); clearTimeout(s.pubT); s.pubT = 0;
+    s.host = false; s.eng = null; s.hs = null; s.st = null; s.key = '';
+    s.quiet = Date.now();
+    write(HOST_KEY, null);
+    ME.last = { code: s.code, at: Date.now(), host: false }; saveMe();
+    recvState(s, d);
+    hello(s);
+    toast('رجعت! ' + nameOf(d, hostId(d)) + ' بقى هو المضيف');
   }
   function closeRoom(s, keepHost) {
     if (!s || !s.alive) return;
@@ -9944,14 +10008,16 @@ button.o-ans { cursor: pointer; }
 
   // ---------- player side ----------
   function recvState(s, d) {
-    if (!s.alive || s.host) return;
+    if (!s.alive) return;
+    if (s.host) { if (d && d.hid === s.hs.hid && Array.isArray(d.players) && hostId(d) !== ME.pid && newer(d, s.hs)) stepDown(s, d); return; }
     if (!d) { if (s.st) gone(s, 'المضيف قفل الأوضة.'); return; }
     if (!d.hid || !Array.isArray(d.players)) return;
     if (d.t && Math.abs(Date.now() - d.t) > 6 * 3600e3) return; // a room left over from long ago
     const old = s.st;
-    if (old && old.hid === d.hid && d.v < old.v) return;
-    s.heard = Date.now();
-    if (old && old.hid === d.hid && d.v === old.v) { paintLink(s); return; }
+    const nw = old && old.hid === d.hid ? newer(d, old) : true; // null: the same host, compare versions
+    if (nw === false || (nw === null && d.v < old.v)) return;
+    s.heard = s.quiet = Date.now();
+    if (nw === null && d.v === old.v) { paintLink(s); return; }
     s.st = d;
     const ack = (d.acks && d.acks[ME.pid]) || [];
     for (const k of [...s.pending.keys()]) if (ack.includes(k)) s.pending.delete(k);
@@ -9988,7 +10054,7 @@ button.o-ans { cursor: pointer; }
     }, 50);
   }
   function saveHost(s) {
-    write(HOST_KEY, { code: s.code, at: Date.now(), hid: s.hs.hid, v: s.hs.v,
+    write(HOST_KEY, { code: s.code, at: Date.now(), hid: s.hs.hid, v: s.hs.v, e: s.hs.e || 0,
       players: s.hs.players.map((p) => ({ id: p.id, name: p.name, color: p.color, score: p.score, host: !!p.host })) });
   }
   function freeColor(st) { const used = st.players.map((p) => p.color); return COLORS.find((c) => !used.includes(c)) || COLORS[st.players.length % COLORS.length]; }
@@ -10512,7 +10578,7 @@ button.o-ans { cursor: pointer; }
   function createRoom(saved) {
     let hs;
     if (saved && saved.players) {
-      hs = { app: 1, code: saved.code, hid: saved.hid || N.rand(6), v: (saved.v || 0) + 1, t: 0, phase: 'lobby', g: null, last: null, acks: {},
+      hs = { app: 1, code: saved.code, hid: saved.hid || N.rand(6), v: (saved.v || 0) + 1, e: saved.e || 0, t: 0, phase: 'lobby', g: null, last: null, acks: {},
         players: saved.players.filter((p) => p && p.id).slice(0, MAXP).map((p) => ({ id: p.id, name: p.name, color: p.color, score: +p.score || 0, on: p.id === ME.pid, host: p.id === ME.pid })) };
       if (!hs.players.some((p) => p.id === ME.pid)) hs.players.unshift({ id: ME.pid, name: ME.name, color: COLORS[0], score: 0, on: true, host: true });
     } else {
@@ -10547,7 +10613,7 @@ button.o-ans { cursor: pointer; }
     if (!s || !s.linkEl) return;
     let cls = 'ok', txt = 'متصل';
     if (!s.up) { cls = s.failed ? 'bad' : 'wait'; txt = s.failed ? 'مفيش اتصال' : 'بيوصل…'; }
-    else if (!s.host && s.st && Date.now() - s.heard > 12000) { cls = 'wait'; txt = 'المضيف مش باين'; }
+    else if (!s.host && s.st && Date.now() - s.heard > 12000) { cls = 'wait'; txt = 'المضيف فصل…'; }
     s.linkEl.className = 'o-link ' + cls;
     s.linkEl.textContent = txt;
   }
@@ -10618,7 +10684,7 @@ button.o-ans { cursor: pointer; }
     const el = h('div', { class: 'o-lobby' },
       h('div', { class: 'o-code' }, h('span', { class: 'o-code-l' }, 'كود الأوضة'), h('bdi', { class: 'o-code-n', dir: 'ltr' }, s.code), shareRow(s.code)),
       h('div', { class: 'o-sec' }, h('h3', null, 'اللي في الأوضة ', count), list),
-      wait, s.host ? h('p', { class: 'hint o-hosthint' }, 'خليك فاتح التطبيق طول اللعب: موبايلك هو اللي بيدير الأوضة، ولو قفلته اللعب هيقف عند الكل.') : null, s.host ? picker(s) : null);
+      wait, s.host ? h('p', { class: 'hint o-hosthint' }, 'خليك فاتح التطبيق طول اللعب: موبايلك هو اللي بيدير الأوضة. لو فصلت، حد تاني من الشلة هيكمّل مكانك بعد ثواني.') : null, s.host ? picker(s) : null);
     function update(st) {
       clear(list);
       st.players.forEach((p) => list.append(h('div', { class: 'o-player' + (p.on ? '' : ' off'), style: teamStyle(p) },
